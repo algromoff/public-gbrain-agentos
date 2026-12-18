@@ -38,6 +38,25 @@ SQL_UPDATE_STATUS = """
     WHERE id = $1
 """
 
+# embedding_jobs has UNIQUE (doc_id, status), but a doc edited again gets a new
+# job while its old completed/failed rows stay. Moving the new job into a status
+# an old row of the same doc already holds raised UniqueViolation, and the
+# except-branch then hit the same wall on "failed": the worker crashed on every
+# start (Beloe Solntse, 02.12.2026, job 34 of doc 31, down 16 days). The old row
+# of that status is history only - drop it first.
+SQL_DROP_SAME_STATUS = """
+    DELETE FROM embedding_jobs
+    WHERE doc_id = (SELECT doc_id FROM embedding_jobs WHERE id = $1)
+      AND status = $2
+      AND id <> $1
+"""
+
+
+async def _set_status(conn, job_id: int, status: str) -> None:
+    await conn.execute(SQL_DROP_SAME_STATUS, job_id, status)
+    await conn.execute(SQL_UPDATE_STATUS, job_id, status)
+
+
 SQL_DELETE_CHUNKS = """
     DELETE FROM chunks WHERE doc_id = $1
 """
@@ -92,12 +111,12 @@ async def _process_job(
     """
     logger.info("Processing job %d (doc %d, path=%s)", job_id, doc_id, path)
 
-    await conn.execute(SQL_UPDATE_STATUS, job_id, "processing")
+    await _set_status(conn, job_id, "processing")
 
     chunks = chunk_text(body)
     if not chunks:
         logger.warning("Job %d: empty body, marking completed", job_id)
-        await conn.execute(SQL_UPDATE_STATUS, job_id, "completed")
+        await _set_status(conn, job_id, "completed")
         return
 
     embeddings = embedder.embed(chunks)
@@ -117,7 +136,7 @@ async def _process_job(
             _vec_to_str(embedding),
         )
 
-    await conn.execute(SQL_UPDATE_STATUS, job_id, "completed")
+    await _set_status(conn, job_id, "completed")
     logger.info(
         "Job %d completed: %d chunks embedded for doc %d",
         job_id,
@@ -168,11 +187,7 @@ async def run_worker() -> None:
                                     "Job %d failed", row["id"]
                                 )
                                 await sp.rollback()
-                                await conn.execute(
-                                    SQL_UPDATE_STATUS,
-                                    row["id"],
-                                    "failed",
-                                )
+                                await _set_status(conn, row["id"], "failed")
 
             if not rows and not _shutdown.requested:
                 embedder.release_if_idle()
