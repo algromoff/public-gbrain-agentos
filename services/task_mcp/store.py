@@ -181,9 +181,22 @@ async def update_task(
         ValueError: If no valid fields provided, task not found, or invalid values.
     """
     allowed_fields = {"title", "description", "assignee", "priority", "metadata"}
+    # metadata_merge / metadata_drop (task 1249): change some keys atomically in
+    # SQL, keep the rest. Plain metadata replaces the whole dict and loses keys
+    # another writer added between task_get and task_update.
+    merge = fields.get("metadata_merge")
+    drop = fields.get("metadata_drop")
+    if merge is not None and not isinstance(merge, dict):
+        raise ValueError("metadata_merge must be an object")
+    if drop is not None and (not isinstance(drop, list)
+                             or not all(isinstance(k, str) for k in drop)):
+        raise ValueError("metadata_drop must be a list of keys")
     updates = {k: v for k, v in fields.items() if k in allowed_fields and v is not None}
+    partial = bool(merge) or bool(drop)
+    if partial and "metadata" in updates:
+        raise ValueError("use either metadata or metadata_merge/metadata_drop, not both")
 
-    if not updates:
+    if not updates and not partial:
         raise ValueError("no valid fields to update")
 
     if "title" in updates:
@@ -211,6 +224,15 @@ async def update_task(
             params.append(value)
         param_idx += 1
 
+    if partial:
+        # (metadata - keys) || patch: one statement, no read-modify-write window.
+        set_parts.append(
+            f"metadata = (COALESCE(metadata, '{{}}'::jsonb) - ${param_idx}::text[])"
+            f" || ${param_idx + 1}::jsonb")
+        params.append(list(drop or []))
+        params.append(_json_dumps(merge or {}))
+        param_idx += 2
+
     set_parts.append("updated_at = now()")
     params.append(task_id)
 
@@ -229,7 +251,7 @@ async def update_task(
 
     logger.info(
         "task.update id=%d fields=%s by=%s",
-        task_id, list(updates.keys()), agent,
+        task_id, list(updates.keys()) + (["metadata_merge"] if partial else []), agent,
     )
     return _row_to_dict(row)
 

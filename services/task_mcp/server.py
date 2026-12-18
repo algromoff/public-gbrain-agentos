@@ -163,9 +163,15 @@ async def task_update(
     assignee: str | None = None,
     priority: str | None = None,
     metadata: dict[str, Any] | None = None,
+    metadata_merge: dict[str, Any] | None = None,
+    metadata_drop: list[str] | None = None,
     ctx: Any = None,
 ) -> dict[str, Any]:
-    """Update specific fields of a task. Only provided fields are changed."""
+    """Update specific fields of a task. Only provided fields are changed.
+
+    metadata replaces the whole metadata dict. To change only some keys use
+    metadata_merge (keys to set) and/or metadata_drop (keys to remove): the
+    other keys stay as they are, even if someone wrote them a moment ago."""
     pool = await _get_pool()
     agent_ctx = await _resolve_caller(ctx, pool)
     _require_write(agent_ctx)
@@ -176,6 +182,8 @@ async def task_update(
         assignee=assignee,
         priority=priority,
         metadata=metadata,
+        metadata_merge=metadata_merge,
+        metadata_drop=metadata_drop,
     )
     await log_audit(
         pool, agent_ctx.agent, "task_update",
@@ -184,6 +192,7 @@ async def task_update(
                 "title": title, "description": description,
                 "assignee": assignee, "priority": priority,
                 "metadata": metadata,
+                "metadata_merge": metadata_merge, "metadata_drop": metadata_drop,
             }.items() if v is not None
         ]},
         "ok", 0,
