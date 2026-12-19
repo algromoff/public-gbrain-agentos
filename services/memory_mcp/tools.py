@@ -33,6 +33,10 @@ from .path_guard import validate_path
 
 logger = logging.getLogger(__name__)
 
+# A knowledge card is a summary (15-30 lines, task 1242); longer text belongs
+# in the permanent file the card points to.
+KNOWLEDGE_MAX_LINES = 40
+
 # Per-request auth captured by ASGI middleware in server.py. Holds a
 # Bearer string (existing behavior), a HmacAuthValue (Hermes HMAC), or
 # None. Workaround for FastMCP stateless HTTP not surfacing request
@@ -1172,6 +1176,82 @@ def register_tools(
             pool, agent_ctx.agent, "create_external_note",
             {"title": title, "source": source, "path": rel_path},
             "ok", int((time.monotonic() - t0) * 1000),
+        )
+        return f"created: {rel_path}"
+
+    # ------------------------------------------------------------------
+    # 4b. create_knowledge_note
+    # ------------------------------------------------------------------
+    @gated_tool("create_knowledge_note", annotations={"readOnlyHint": False})
+    async def create_knowledge_note(
+        title: str,
+        body: str,
+        source_path: str,
+        tags: list[str],
+        ctx: dict[str, object] | None = None,
+    ) -> str:
+        """Create a knowledge card in 50-knowledge/: what was found, short.
+
+        A card is the searchable summary of finished research (15-30 lines);
+        the full material lives in a permanent file named by ``source_path``
+        (a path on disk or a URL). Same title again updates the same card.
+        """
+        t0 = time.monotonic()
+        pool: asyncpg.Pool = await get_pool_fn()  # type: ignore[misc]
+        agent_ctx = await _authenticate_request(ctx, pool)
+        scope = "50-knowledge"
+
+        if not check_write_scope(agent_ctx, scope):
+            raise PermissionError(
+                f"Agent '{agent_ctx.agent}' cannot write to {scope}"
+            )
+        source_path = (source_path or "").strip()
+        if not source_path:
+            raise ValueError(
+                "source_path is required: the card points to the full material"
+            )
+        lines = len(body.strip().splitlines())
+        if lines > KNOWLEDGE_MAX_LINES:
+            raise ValueError(
+                f"card body is {lines} lines, max {KNOWLEDGE_MAX_LINES}: keep "
+                "the summary here, the details in source_path"
+            )
+
+        slug = _slugify(title)
+        rel_path = f"{scope}/{slug}.md"
+        abs_path = validate_path(rel_path, vault_root)
+
+        fm = {
+            "type": "knowledge",
+            "created": _now_iso(),
+            "updated": _now_iso(),
+            "agent": agent_ctx.agent,
+            "source_path": source_path,
+            "tags": tags,
+            "related": [],
+        }
+        content = _build_frontmatter(fm) + f"\n# {title}\n\n{body}\n\nПолностью: {source_path}\n"
+        content_hash = _sha256(content)
+
+        doc_id, changed = await _upsert_document(
+            pool, rel_path, fm, body, content_hash, "knowledge", agent_ctx.agent,
+        )
+        if not changed:
+            await log_audit(
+                pool, agent_ctx.agent, "create_knowledge_note",
+                {"title": title, "path": rel_path}, "unchanged",
+                int((time.monotonic() - t0) * 1000),
+            )
+            return f"unchanged: {rel_path}"
+
+        abs_path.parent.mkdir(parents=True, exist_ok=True)
+        abs_path.write_text(content, encoding="utf-8")
+
+        await _queue_embedding(pool, doc_id)
+        await log_audit(
+            pool, agent_ctx.agent, "create_knowledge_note",
+            {"title": title, "path": rel_path}, "ok",
+            int((time.monotonic() - t0) * 1000),
         )
         return f"created: {rel_path}"
 

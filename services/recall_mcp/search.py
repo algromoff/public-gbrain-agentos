@@ -131,7 +131,10 @@ def _build_scope_filter(
     Returns:
         (sql_fragment, params) tuple.
     """
-    clauses: list[str] = []
+    # Superseded notes (create_decision_note / supersede_decision set
+    # is_latest: false) stay readable via get/related, but recall must not
+    # surface a cancelled decision next to the one that replaced it.
+    clauses: list[str] = ["(d.frontmatter->>'is_latest') IS DISTINCT FROM 'false'"]
     params: list[Any] = []
     idx = param_offset
 
